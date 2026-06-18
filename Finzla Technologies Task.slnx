@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src\TransactionIngestion.Api\TransactionIngestion.Api.csproj" />
+  <Project Path="tests\TransactionIngestion.Tests\TransactionIngestion.Tests.csproj" />
+</Solution>
