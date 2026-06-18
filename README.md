@@ -1,182 +1,96 @@
 # Transaction Ingestion Webhook Service
 
-A production-ready .NET 8 minimal API that ingests transaction webhooks, enforces idempotency via row-level locking, computes currency-converted derived records, and returns structured results.
+A .NET 8 minimal API that accepts transaction webhooks, ensures idempotent processing, converts currencies, and returns a clean derived record. Built with **Dapper**, **MediatR**, and **PostgreSQL**.
 
 ---
 
-## Running Locally
-
-```bash
-# Requires Docker (for PostgreSQL) and .NET 8 SDK
-
-docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=transactions postgres:16-alpine
-
-cd src/TransactionIngestion.Api
-dotnet run
-```
-
-Apply the schema from `src/TransactionIngestion.Api/Persistence/Schema.sql` against your local database before the first run.
-
----
-
-## Running Tests
-
-```bash
-# Docker must be running (Testcontainers spins up Postgres automatically)
-dotnet test
-```
-
----
-
-## POST /webhooks/transactions
-
-**Request**
-```json
-{
-  "transactionId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-  "provider": "StripeWebhook",
-  "amount": 150.00,
-  "currency": "EUR",
-  "timestamp": "2024-01-15T10:30:00Z",
-  "metadata": { "orderId": "ORD-001" }
-}
-```
-
-**200 OK Response**
-```json
-{
-  "transactionId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-  "originalAmount": 150.00,
-  "originalCurrency": "EUR",
-  "convertedAmount": 247500.00,
-  "baseCurrency": "NGN",
-  "exchangeRate": 1650.00,
-  "timestamp": "2024-01-15T10:30:00Z"
-}
-```
-
-**400 Bad Request Response**
-```json
-{
-  "errors": {
-    "Amount": ["amount must be greater than zero."],
-    "Currency": ["currency must be one of: EUR, GBP, JPY, USD."]
-  }
-}
-```
-
-Supported currencies: `EUR`, `GBP`, `JPY`, `USD`, `NGN`.
-
----
-
-## Architecture
+## Architecture Overview
 
 ### MediatR CQRS Pipeline
-All webhook handling flows through a MediatR `IRequestHandler`. A `ValidationBehavior<TRequest, TResponse>` pipeline behaviour runs FluentValidation before the handler is ever reached, keeping the handler free of validation noise.
 
-### Dapper + Raw SQL
-Dapper is used instead of EF Core for explicit, readable SQL. Given the small, stable schema (two tables, no migrations needed at runtime) EF Core's overhead and abstraction are not justified. Raw SQL also makes the locking semantics (`SELECT ... FOR UPDATE`) transparent rather than hidden behind LINQ expression trees.
+Requests flow through a MediatR handler with a `ValidationBehavior` sitting in front of it. FluentValidation runs before the handler ever sees the request, keeping the handler clean and focused purely on business logic.
 
-### Row-Level Locking Idempotency
-On every ingest request the handler opens a `READ COMMITTED` transaction and immediately issues `SELECT ... FOR UPDATE` on `transactions` for the given `transactionId`. If a row is found the already-computed derived record is returned unchanged. If no row exists, the raw transaction and derived record are inserted in the same transaction, then committed. Because the lock is held from read through write, two concurrent requests for the same `transactionId` cannot both insert — the second waits, finds the row already committed by the first, and returns the existing result.
+### Dapper and Raw SQL
 
-### CorrelationId Middleware
-`CorrelationIdMiddleware` runs first in the pipeline. It reads `X-Correlation-Id` from the incoming request header (or generates a new `Guid` if absent), stores it in `HttpContext.Items`, pushes it onto Serilog's `LogContext` via `LogContext.PushProperty`, and echoes it back in the response header. Every log line for the duration of that request will carry the correlation ID automatically.
+Dapper was chosen over EF Core because the schema is small (two tables, no runtime migrations) and the queries are simple enough that raw SQL is more readable than LINQ. It also makes row-level locking explicit — writing `SELECT ... FOR UPDATE` leaves zero ambiguity about what the database is doing.
+
+### Row-Level Locking for Idempotency
+
+When a webhook arrives, the handler opens a `READ COMMITTED` transaction and immediately runs `SELECT ... FOR UPDATE` on the `transactions` table for that `transactionId`.
+
+- If the row **already exists** → returns the stored derived record.
+- If it **doesn't exist** → inserts both the raw transaction and the derived record within the same transaction, then commits.
+
+Because the lock is held from the read all the way through the write, two identical requests racing each other can't both insert — the second one waits, sees the row the first one committed, and returns the same result. A `UNIQUE` constraint is also added at the database layer as a safety net in case the application layer is bypassed.
+
+### Correlation ID Middleware
+
+A lightweight middleware runs before everything else. It:
+
+1. Reads `X-CorrelationId` from the incoming request (or generates a fresh GUID if the header is missing).
+2. Stashes it in `HttpContext.Items`.
+3. Pushes it into Serilog's log context.
+4. Sends it back in the response header.
+
+Every log line for that request automatically carries the same correlation ID — no need to thread it through method signatures manually. This makes tracing the full lifecycle of any transaction straightforward.
+
+---
+
+## Design Decisions
+
+### `SELECT ... FOR UPDATE` vs `ON CONFLICT DO NOTHING`
+
+`ON CONFLICT DO NOTHING` silently swallows duplicates and returns no row, making it impossible to distinguish "already processed" from "insert failed for another reason." It also creates a race between the insert and a follow-up select to fetch the derived record. Locking the row first with `SELECT ... FOR UPDATE` gives deterministic read-then-write behaviour that's safe even when the derived computation has side effects.
+
+### Dapper over EF Core
+
+EF Core shines with rich domain models and complex relationships. This service has two flat tables and a single write path. Dapper keeps the data layer to roughly 60 lines of clear SQL with zero ORM overhead.
+
+### No Redis Distributed Locks
+
+Redis was considered and rejected. It adds a whole extra infrastructure dependency (Redis cluster, connection management, TTL tuning) for a problem PostgreSQL already solves atomically. A database lock lives right next to the data it protects and doesn't require a separate service.
 
 ---
 
 ## Assumptions
 
-1. **Exchange rates are static** — rates are hardcoded in a dictionary inside the handler. A production system would source these from a live feed, but for this demo the values are fixed at build time.
-2. **Provider sends UTC timestamps** — all `timestamp` values are stored and returned as `TIMESTAMPTZ`; no timezone conversion is applied.
-3. **`transactionId` is globally unique** — the uniqueness contract is owned by the upstream provider. The service enforces it at the database level via a `UNIQUE` constraint and relies on it for idempotency.
+1. **Exchange rates are static** — rates live in a hardcoded dictionary inside the handler. In production these would be pulled from a live feed.
+2. **Provider sends UTC timestamps** — all timestamp values are stored and returned as `TIMESTAMPTZ`.
+3. **`transactionId` is globally unique** — the uniqueness contract belongs to the upstream provider; the service enforces it with a `UNIQUE` constraint and relies on it for idempotency.
 
 ---
 
-## Key Decisions
+## Failure Handling
 
-### 1 — `SELECT … FOR UPDATE` vs `ON CONFLICT DO NOTHING`
-`ON CONFLICT DO NOTHING` silently discards the conflicting insert and returns no row, making it impossible to distinguish "already processed" from "insert failed for another reason". It also creates a race between the INSERT and a subsequent SELECT to fetch the derived record. `SELECT ... FOR UPDATE` acquires the lock before any write happens, giving deterministic read-then-write semantics that are safe even when the derived computation has external side effects.
+### Database Connection Pool Exhaustion
 
-### 2 — Dapper over EF Core
-EF Core is valuable for complex domain models with rich relationships. This service has two flat tables and a single write path. Dapper keeps the data layer to ~60 lines of explicit SQL with zero ORM ceremony, and the locking query is written exactly as intended without relying on EF Core query hints or raw SQL escape hatches.
+If traffic spikes and the Npgsql pool runs dry, new requests queue or time out. Because idempotency is baked in, the webhook provider can safely retry with exponential back-off — duplicate deliveries produce the same result without any re-processing.
 
----
+Pool size is tunable via the `Maximum Pool Size` parameter in the connection string, and ECS Fargate can scale API replicas horizontally.
 
-## Rejected Alternative
+### Future: Queue-Based Ingestion
 
-**Redis distributed locks** were considered for idempotency. Rejected because they add an infrastructure dependency (Redis cluster, connection management, TTL tuning) for a problem that is already solved atomically within the existing PostgreSQL transaction. A database lock is co-located with the data it protects and requires no additional service.
-
----
-
-## Failure Scenario
-
-**Database connection pool exhaustion under high load.** Under a sudden spike the Npgsql pool may be fully occupied, causing new requests to queue or time out. Mitigation: the idempotency guarantee means the webhook provider can safely retry with exponential back-off — duplicate deliveries will return the same result without re-processing. On the infrastructure side, pool size is tunable via the connection string (`Maximum Pool Size`) and ECS Fargate auto-scaling can add API replicas horizontally.
+Current transaction volumes are modest, so the service runs a minimal synchronous handler that writes directly to the database. As volumes grow, the plan is to introduce a queue (Amazon SQS, RabbitMQ, or similar) and an **outbox pattern** to decouple ingestion from processing — ensuring no transaction is lost even if the database is temporarily unavailable.
 
 ---
 
 ## AWS Deployment
 
-| Concern | Solution |
+| Concern | Approach |
 |---|---|
-| **Hosting** | ECS Fargate — serverless container management, no patching, scales to zero |
-| **Database** | Amazon RDS PostgreSQL 16, private subnet, security group allowing only ECS task SG on port 5432 |
-| **Secrets** | AWS Systems Manager Parameter Store for connection string; Secrets Manager for HMAC shared secret |
-| **Logging** | Serilog console sink → ECS stdout → CloudWatch Logs. CloudWatch Alarms on `5xx` error rate and P99 latency |
-| **Webhook security** | HMAC-SHA256 `X-Signature` header verified in middleware before the request reaches any handler; invalid signature → `401 Unauthorized` |
+| **Hosting** | ECS Fargate — serverless containers, no patching, scales easily |
+| **Database** | Amazon RDS PostgreSQL 16 in a private subnet; security group allows connections only from the ECS task security group on port 5432 |
+| **Secrets** | Connection string in AWS Systems Manager Parameter Store; HMAC shared secret in Secrets Manager |
+| **Logging** | Serilog writes structured logs to stdout; ECS forwards to CloudWatch Logs; CloudWatch Alarms fire on elevated 5xx error rates and P99 latency |
+| **Webhook security** | Every request must carry an `HMAC-SHA256` `X-Signature` header; middleware validates the signature before the request reaches any handler — invalid requests return `401 Unauthorized` |
 
 ---
 
 ## CI/CD Pipeline
 
-```yaml
-name: CI/CD
-
-on:
-  push:
-    branches: [main]
-
-jobs:
-  build-test-deploy:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: transactions_test
-        ports: ["5432:5432"]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.x
-
-      - name: Build
-        run: dotnet build --configuration Release
-
-      - name: Test
-        run: dotnet test --configuration Release --no-build
-
-      - name: Docker build
-        run: docker build -t transaction-ingestion:${{ github.sha }} .
-
-      - name: Push to ECR
-        run: |
-          aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
-          docker tag transaction-ingestion:${{ github.sha }} $ECR_REGISTRY/$ECR_REPO:${{ github.sha }}
-          docker push $ECR_REGISTRY/$ECR_REPO:${{ github.sha }}
-        env:
-          ECR_REGISTRY: ${{ secrets.ECR_REGISTRY }}
-          ECR_REPO: transaction-ingestion
-
-      - name: Deploy to ECS
-        run: |
-          aws ecs update-service \
-            --cluster production \
-            --service transaction-ingestion \
-            --force-new-deployment
-```
+1. A push to `main` triggers the pipeline.
+2. The app is compiled in Release mode.
+3. Tests run against a real PostgreSQL service container — no mocking the database.
+4. On passing tests, a Docker image is built and tagged with the commit SHA.
+5. The image is pushed to Amazon ECR.
+6. ECS is instructed to pick up the new image and deploy.
